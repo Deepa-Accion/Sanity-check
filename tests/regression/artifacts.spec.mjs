@@ -14,9 +14,8 @@ import {
   searchAndValidateRecord,
 } from "../../Pages/artifactsPage.js";
 import { DEFAULT_BASE_URL } from "../../Pages/dashboardPage.js";
-import { ensureOnboardingPage } from "../../Pages/knowlegeBase.js";
+import { ensureProjectCreated, ensureProjectOpen } from "../../Pages/projectPage.js";
 import {
-  ensureProjectCreated,
   prepareFunctionalMetrics,
   cleanupCreatedProjects,
 } from "./regression-utils.mjs";
@@ -66,37 +65,18 @@ test.describe("Regression - Artifacts", () => {
 
     const projectState = {};
     await ensureProjectCreated(sharedPage, projectState);
-    await ensureOnboardingPage(sharedPage, projectState.projectId);
+    await ensureProjectOpen(sharedPage, projectState); // /onboarding/<id> no longer exists; open the project so its UUID is in the URL
     await prepareFunctionalMetrics(sharedPage, projectState);
     projectName = projectState.projectName;
     projectId = projectState.projectId;
     createdProjectNames.add(projectName);
 
+    
     await sharedPage.goto(`${DEFAULT_BASE_URL}knowledge/${projectId}`, { waitUntil: "domcontentloaded" });
     await expect(sharedPage.getByRole("heading", { name: "Artifacts", exact: true })).toBeVisible({ timeout: 15000 });
 
-    // Wait until at least 1 artifact row exists — confirms persona generation has propagated
-    await expect.poll(
-      async () => {
-        const count = await sharedPage
-          .getByRole("row")
-          .filter({ hasText: /Functional/i })
-          .count()
-          .catch(() => 0);
-        if (count === 0) {
-          await sharedPage.reload({ waitUntil: "domcontentloaded" });
-          await sharedPage.waitForTimeout(3000);
-        }
-        return count;
-      },
-      {
-        timeout: 120000,
-        intervals: [5000, 10000, 15000],
-        message: "Expected at least 1 artifact row (persona not yet generated)",
-      }
-    ).toBeGreaterThan(0);
-
-    console.log("[artifacts.beforeAll] Project ready — artifact rows confirmed");
+    // The Artifacts page now starts empty; the first test generates the artifact the later serial tests use.
+    console.log("[artifacts.beforeAll] Project ready — Artifacts page open");
   });
 
   // No fixture needed — sharedPage is already authenticated and open

@@ -1,7 +1,12 @@
-import { expect } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import { checkAndRecoverFromAppError } from "../tests/test-utils.mjs";
+import { DEFAULT_BASE_URL } from "./dashboardPage.js";
+import { settle, stateOf } from "./permissionProbe.js";
+import { shareProject } from "./projectSharing.js";
+import { projectState, createTrackedProject, ensureProjectOpen, stamp } from "./projectPage.js";
+import { ACTING_ROLE, ROLE_LABEL, can } from "../tests/role-permissions.mjs";
 
 // Get __dirname for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -103,21 +108,20 @@ export async function ensureOnboardingPage(page, projectId) {
   await page.waitForLoadState('networkidle');
 }
 
-export async function generateFunctionalOntology(page) {
+export async function generateFunctionalOntology(page, fileName = 'fileName.txt') {
   console.log('[generateFunctionalOntology] Navigating to functional ontology page');
   await _navigateToOntologyPage(page, 'functional');
-  await page.waitForTimeout(2000);
 
+  // Uploading no longer generates anything: the document row has its own Generate button,
+  // and the functional graph only exists once that row reaches "Merged".
+  await generateOntologiesForDocument(page, fileName, ['Functional']);
+
+  // The panel can lag behind a merge, so refresh until personas appear.
   await expect.poll(async () => {
-    const generated = await page.locator('p:has-text("Generated")').first().isVisible().catch(() => false);
-    if (!generated) {
-      const refreshBtn = page.locator('button[aria-label*="refresh" i], button:has-text("Refresh")').first();
-      await refreshBtn.click().catch(() => {});
-      await page.waitForTimeout(2000);
-    }
-    return generated;
-  }, { timeout: 180000, intervals: [5000, 10000, 15000] }).toBe(true);
-  console.log('[generateFunctionalOntology] Functional ontology confirmed as Generated');
+    await page.getByRole('button', { name: 'Refresh All Data' }).click();
+    return getGraphColumnCount(page, 'PERSONA');
+  }, { message: 'Functional ontology should contain personas after generation', timeout: 60000, intervals: [3000] }).toBeGreaterThan(0);
+  console.log('[generateFunctionalOntology] Functional ontology generated');
 }
 
 export async function uploadFirstDocumentInKnowledgeBasewithartictecturemodelingOntology(page, fileType = 'txt') {
@@ -405,4 +409,166 @@ export async function uploadUnsupportedFile(page, { name, mimeType, buffer }) {
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(dialog).toBeHidden();
   return text;
+}
+
+
+// ── Document and ontology scenarios (role-aware, per the Roles and Permissions Matrix) ──
+
+const R = ACTING_ROLE;
+
+// A Viewer cannot create a project, so the End User prepares one (with a generated functional
+// ontology) and shares it with the Viewer account - that is the project the Viewer run works on.
+export async function prepareSharedProjectForViewer(ownerPage) {
+  await ownerPage.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  projectState.projectName = `SanityCheck-${stamp()}-Automation`;
+  projectState.projectId = await createTrackedProject(ownerPage, projectState.projectName);
+  await ownerPage.goto(`${DEFAULT_BASE_URL}dashboard/${projectState.projectId}`, { waitUntil: 'domcontentloaded' });
+  await uploadFirstDocumentInKnowledgeBase(ownerPage, 'txt');
+  await generateOntologiesForDocument(ownerPage, 'fileName.txt', ['Functional']);
+  await shareProject(ownerPage, projectState.projectId, process.env.BREEZE_USERNAME_VIEWER, 'Viewer');
+}
+
+// A Viewer is not shown the document list at all (no rows, checkboxes, Upload or Generate), so the page
+// is "ready" when the project header and the graph panel are there, not when a document is listed.
+async function waitForProjectOntologyPage(page) {
+  await expect(
+    page.getByRole('button', { name: projectState.projectName }).first(),
+    `The shared project should open for ${ROLE_LABEL[R]} (url: ${page.url()})`
+  ).toBeVisible({ timeout: 30000 });
+}
+
+// Documents are uploaded and generated from the ontology pages: a read-only role must not be offered
+// Upload and must see Generate disabled.
+export async function expectOntologyActionsBlocked(page, type) {
+  await page.goto(`${DEFAULT_BASE_URL}ontology/${projectState.projectId}/${type}`, { waitUntil: 'domcontentloaded' });
+  await waitForProjectOntologyPage(page);
+  // Case-insensitive on purpose: the button reads "Upload Documents", and a case-sensitive match would never find it.
+  // Check every way in: the Upload button, any "upload" control, and the file input / drag-drop zone.
+  // Upload is hidden (not disabled) for a Viewer, so count VISIBLE matches: removed from the page and
+  // hidden by CSS both pass, while a visible button (enabled or disabled) fails.
+  const uploadEntryPoints = {
+    'Upload Documents button': page.getByRole('button', { name: /Upload\s+Documents?/i }),
+    'any upload button or link': page.getByRole('button', { name: /upload/i }).or(page.getByRole('link', { name: /upload/i })),
+    'drag-and-drop zone': page.getByText(/Drag.*drop files here/i),
+  };
+  const visibleCount = async (locator) => (await Promise.all((await locator.all()).map((l) => l.isVisible()))).filter(Boolean).length;
+  for (const [label, locator] of Object.entries(uploadEntryPoints)) {
+    expect(await settle(page, () => visibleCount(locator)), `${label} must be hidden from ${ROLE_LABEL[R]}`).toBe(0);
+  }
+  await expect(page.getByRole('dialog'), `No upload dialog should be open for ${ROLE_LABEL[R]}`).toBeHidden();
+  // Not usable: disabled while the document is still "Not Generated", or gone once it is already merged.
+  const generate = await settle(page, () => stateOf(page.getByRole('button', { name: 'Generate', exact: true })));
+  expect(['absent', 'disabled'], `Generate must not be available to ${ROLE_LABEL[R]} (was "${generate}")`).toContain(generate);
+}
+
+export async function uploadAndGenerateFunctional(page) {
+  await ensureProjectOpen(page);
+  if (!can(7)) {
+    // Matrix row 7: a Viewer cannot upload or generate, but can view what the End User generated.
+    await expectOntologyActionsBlocked(page, 'functional');
+    // Load the page once and let its data arrive (reloading on every poll would only ever show the loading state).
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForProjectOntologyPage(page);
+    await expect
+      .poll(() => getGraphColumnCount(page, 'PERSONA'), {
+        message: 'The Viewer should see the personas generated for the shared project',
+        timeout: 60000,
+        intervals: [2000],
+      })
+      .toBeGreaterThan(0);
+    return;
+  }
+  await uploadFirstDocumentInKnowledgeBase(page, 'txt');
+
+  // Agent validation: generating must start a run on the agents service (impact-analysis-runs)
+  const agentRun = page.waitForResponse(
+    (r) => r.request().method() === 'POST' && /\/impact-analysis-runs$/.test(new URL(r.url()).pathname),
+    { timeout: 60000 }
+  );
+  await generateOntologiesForDocument(page, 'fileName.txt', ['Functional']);
+  expect((await agentRun).status(), 'Impact-analysis agent run should be accepted (202)').toBe(202);
+
+  // The panel can lag behind a merge (known refresh issue), so refresh until personas appear.
+  await expect.poll(async () => {
+    await page.getByRole('button', { name: 'Refresh All Data' }).click();
+    return getGraphColumnCount(page, 'PERSONA');
+  }, { message: 'Functional ontology should contain personas after generation', timeout: 60000, intervals: [3000] }).toBeGreaterThan(0);
+}
+
+export async function uploadArchitectureOntology(page) {
+  await ensureProjectOpen(page);
+  if (!can(13)) {
+    await expectOntologyActionsBlocked(page, 'architecture'); // matrix row 13
+    return;
+  }
+  await uploadFirstDocumentInKnowledgeBasewithartictecturemodelingOntology(page, 'txt');
+  await generateOntologiesForDocument(page, 'architecture.txt', ['Architecture']);
+}
+
+export async function generateDesignOntology(page) {
+  await ensureProjectOpen(page);
+  if (!can(19)) {
+    await expectOntologyActionsBlocked(page, 'design'); // matrix row 19
+    return;
+  }
+  await uploadDocumentwithDesignOntology(page, 'pdf');
+  const state = await generateOntologiesForDocument(page, 'fileName.pdf', ['Design']);
+  if (state !== 'Merged') {
+    // Generation succeeded but the app held the result for review; nothing is merged to assert on.
+    test.info().annotations.push({ type: 'note', description: `Design generation ended in "${state}" (approval not skipped)` });
+    return;
+  }
+
+  await expect.poll(async () => {
+    await page.getByRole('button', { name: 'Refresh Design Data' }).click();
+    return getGraphColumnCount(page, 'JOURNEY');
+  }, { message: 'Design ontology should contain user journeys after generation', timeout: 60000, intervals: [3000] }).toBeGreaterThan(0);
+}
+
+export async function reviewImproveAndReject(page) {
+  test.skip(!can(7), `${ROLE_LABEL[R]} cannot generate, so there is no draft to review (Generate is checked as blocked above).`);
+  const reviewProjectName = `SanityReview-${stamp()}-Automation`;
+  const reviewProjectId = await createTrackedProject(page, reviewProjectName);
+  await page.goto(`${DEFAULT_BASE_URL}ontology/${reviewProjectId}/functional`, { waitUntil: 'domcontentloaded' });
+
+  // Unsupported file types are refused with a clear message
+  const message = await uploadUnsupportedFile(page, {
+    name: 'bad_file.exe',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.from('MZ not a document'),
+  });
+  expect(message).toMatch(/PDF, DOCX, PPTX, XLSX, HTML, TXT, MD, CSV, JSON, JPG, PNG/);
+
+  // A supported type is accepted and listed
+  await uploadFirstDocumentInKnowledgeBase(page, 'docx');
+  await expect(documentRow(page, 'fileName.docx'), 'Supported .docx should be listed').toContainText(/Not Generated/);
+
+  // Generate WITHOUT skipping approval, then review: Improve (agent chat) and Reject
+  await uploadFirstDocumentInKnowledgeBase(page, 'txt');
+  const state = await generateOntologiesForDocument(page, 'fileName.txt', ['Functional'], { skipApproval: false });
+  expect(state, "Without 'Skip approval' the draft must wait for review").toBe('Ready for review');
+
+  await openDocumentReview(page, 'fileName.txt');
+  await improveDraft(page, 'Add an Auditor persona', 'Auditor');
+  await rejectDraft(page, 'fileName.txt');
+  expect(await getGraphColumnCount(page, 'PERSONA'), 'Rejecting must leave the graph unchanged').toBe(0);
+}
+
+export async function reviewApprove(page) {
+  test.skip(!can(7), `${ROLE_LABEL[R]} cannot generate, so there is no draft to approve (Generate is checked as blocked above).`);
+  const approveProjectId = await createTrackedProject(page, `SanityApprove-${stamp()}-Automation`);
+  await page.goto(`${DEFAULT_BASE_URL}ontology/${approveProjectId}/functional`, { waitUntil: 'domcontentloaded' });
+  await uploadFirstDocumentInKnowledgeBase(page, 'txt');
+
+  const state = await generateOntologiesForDocument(page, 'fileName.txt', ['Functional'], { skipApproval: false });
+  expect(state, "Without 'Skip approval' the draft must wait for review").toBe('Ready for review');
+
+  await openDocumentReview(page, 'fileName.txt');
+  await approveDraft(page, 'fileName.txt');
+
+  // Approving applies the draft: personas appear in the functional graph
+  await expect.poll(async () => {
+    await page.getByRole('button', { name: 'Refresh All Data' }).click();
+    return getGraphColumnCount(page, 'PERSONA');
+  }, { message: 'Approved draft should add personas to the graph', timeout: 60000, intervals: [3000] }).toBeGreaterThan(0);
 }

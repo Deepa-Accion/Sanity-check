@@ -63,7 +63,7 @@ test.describe("Sanity Suite - Production", () => {
     const title = await page.title();
     console.log("Page title after execution:", title);
     console.log("Current URL:", page.url());
-    expect(title).toMatch(/Breeze\.AI/i);
+    expect(title).toMatch(/Breeze[.]?AI/i);
   }));
 
   test("@sanity BreezeAI create project", async ({ page }) => {

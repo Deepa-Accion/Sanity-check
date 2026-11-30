@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { createProject, DEFAULT_BASE_URL } from "../../Pages/dashboardPage.js";
+import { DEFAULT_BASE_URL } from "../../Pages/dashboardPage.js";
 import { uploadFirstpdfDocument, generateFunctionalOntology } from "../../Pages/knowlegeBase.js";
 import { CreateProjectPage } from "../../Pages/createProjectFile.js";
 
@@ -40,60 +40,12 @@ export async function cleanupCreatedProjects(page, createdProjectNames) {
   createdProjectNames.clear();
 }
 
-export async function ensureProjectCreated(page, projectState) {
-  if (projectState.projectName && projectState.projectId) return projectState;
-
-  const currentDateTime = new Date().toISOString().replace(/[:.]/g, "-");
-  projectState.projectName = `SanityCheck-${currentDateTime}-Automation`;
-
-  const projectResponsePromise = page.waitForResponse(
-    (response) => response.request().method() === "POST" && /projects/i.test(response.url()),
-    { timeout: 30000 }
-  ).catch(() => null);
-
-  const returnedProjectId = await createProject(page, projectState.projectName);
-  const projectResponse = await projectResponsePromise;
-  const responseBody = await projectResponse?.json().catch(() => null);
-  const responseProjectId =
-    responseBody?.uuid || responseBody?.id ||
-    responseBody?.data?.uuid || responseBody?.data?.id;
-
-  const url = new URL(page.url());
-  const urlProjectId =
-    url.pathname.match(/\/dashboard\/([^/?#]+)/i)?.[1] ||
-    url.searchParams.get("projectId") ||
-    url.searchParams.get("project_id") ||
-    url.searchParams.get("uuid");
-
-  projectState.projectId = responseProjectId || urlProjectId || returnedProjectId;
-
-  if (!projectState.projectId || projectState.projectId === projectState.projectName) {
-    throw new Error(`Project creation did not return an ID for ${projectState.projectName}`);
-  }
-
-  console.log("Project ID:", projectState.projectId);
-  console.log("Project Name:", projectState.projectName);
-  return projectState;
-}
-
-export async function ensureProjectOpen(page, projectState) {
-  await ensureProjectCreated(page, projectState);
-  if (page.url().includes(`/dashboard/${projectState.projectId}`)) {
-    return projectState.projectId;
-  }
-  // Navigate directly — avoids card-click timing issues in React SPA
-  const base = (process.env.TARGET_URL || "https://ai.accionbreeze.com/").replace(/\/$/, "");
-  await page.goto(`${base}/dashboard/${projectState.projectId}`, { waitUntil: "domcontentloaded" });
-  await page.waitForTimeout(2000);
-  return projectState.projectId;
-}
-
 export async function prepareFunctionalMetrics(page, projectState) {
   //await ensureProjectOpen(page, projectState);
   console.log(`Selected project: ${projectState.projectName}`);
   console.log("Step 1: Uploading document...");
   await uploadFirstpdfDocument(page);
   console.log("Step 2: Generating functional metrics (this may take 2-3 minutes)...");
-  await generateFunctionalOntology(page, projectState.projectId);
+  await generateFunctionalOntology(page, 'ice_cream_ecommerce.pdf');
   return projectState;
 }

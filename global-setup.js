@@ -38,14 +38,23 @@ async function loginAndCaptureSession(browser, { username, password, sessionFile
     await page.goto(TARGET_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
     await page.waitForTimeout(3000);
 
-    if (page.url().includes("/login")) {
-      console.log(`[global-setup:${label}] Redirected to login — performing login flow...`);
+    // Signed out is either a redirect to /login or (newer app) the public landing page with a "Sign in" button.
+    const landingSignIn = page.getByRole("button", { name: /^Sign in( to Breeze)?$/i }).first();
+    const signedOut = page.url().includes("/login") || (await landingSignIn.isVisible().catch(() => false));
 
-      await page
-        .locator('button:has-text("Sign in with Breeze AI"), a:has-text("Sign in with Breeze AI")')
-        .click({ timeout: 15000 });
+    if (signedOut) {
+      console.log(`[global-setup:${label}] Signed out — performing login flow...`);
 
-      await page.waitForURL(/login-new\.accionbreeze\.com/, { timeout: 15000 });
+      // Landing page -> Sign in. Some builds then show an extra "Sign in with Breeze AI" page before the login form.
+      if (!page.url().includes("/login") && (await landingSignIn.isVisible().catch(() => false))) {
+        await landingSignIn.click({ timeout: 15000 });
+      }
+      const withBreeze = page.locator('button:has-text("Sign in with Breeze AI"), a:has-text("Sign in with Breeze AI")').first();
+      if (await withBreeze.isVisible({ timeout: 5000 }).catch(() => false)) {
+        await withBreeze.click({ timeout: 15000 });
+      }
+
+      await page.waitForURL(/login-new\.accionbreeze\.com/, { timeout: 30000 });
       await page.fill("#username, input[name='username']", username);
       await page.fill("#password, input[name='password']", password);
       await page.click("#kc-login, button[name='login'], button[type='submit']");

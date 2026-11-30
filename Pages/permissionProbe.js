@@ -107,7 +107,7 @@ export async function probeProjectAccess(page, { projectId, projectName, documen
   // ── Functional ontology page (documents) ──────────────────────────────────
   await page.goto(`${DEFAULT_BASE_URL}ontology/${projectId}/functional`, { waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('checkbox', { name: `Select ${documentName}` })).toBeVisible({ timeout: 30000 });
-  result.uploadDocuments = await settledState(page, page.getByRole('button', { name: /Upload documents/ }));
+  result.uploadDocuments = await settledState(page, page.getByRole('button', { name: /Upload\s+Documents?/i }));
   result.generateFunctional = await settledState(page, page.getByRole('button', { name: 'Generate', exact: true }));
   result.documentMenu = await observeMenu(page, () => page.getByRole('button', { name: `More actions for ${documentName}` }).click());
 

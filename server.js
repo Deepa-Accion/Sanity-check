@@ -18,6 +18,7 @@ app.use(express.json());
 
 let testRunInProgress = false;
 let currentChild = null;
+let stopRequested = false;
 let lastCustomReportPath = null;
 let lastCustomReportDebug = null;
 
@@ -26,7 +27,16 @@ app.post("/api/run-test", async (req, res) => {
     return res.status(409).json({ error: "A test run is already in progress." });
   }
 
-  const { testType, testScenario, browser, headless, isLocalhost, localhostUrl, prodKey, prodToken, role, clientUrl, modules } = req.body;
+  const { testType, testScenario, browser, headless, isLocalhost, localhostUrl, prodKey, prodToken, role: singleRole, roles: rolesInput, clientUrl, modules } = req.body;
+
+  // Roles to run: the UI sends `roles` (multi-select); `role` (single) is kept for backward compatibility.
+  // Execution order is fixed: default first, then admin, then viewer.
+  const ROLE_ORDER = ['default', 'admin', 'viewer'];
+  const requestedRoles = (Array.isArray(rolesInput) && rolesInput.length ? rolesInput : [singleRole || 'default'])
+    .map((r) => String(r).toLowerCase());
+  const roleList = ROLE_ORDER.filter((r) => requestedRoles.includes(r));
+  if (roleList.length === 0) roleList.push('default');
+  const role = roleList[0];
 
   // Map test scenarios to explicit spec files when possible
   const scenarioMap = {
@@ -92,12 +102,14 @@ app.post("/api/run-test", async (req, res) => {
       viewer:  'session-auth-viewer.json',
       default: null,
     };
-    const roleFile = roleFileMap[role] ?? null;
-    if (roleFile) {
-      fs.writeFileSync(path.join(process.cwd(), roleFile), payload, 'utf8');
+    for (const r of roleList) {
+      const roleFile = roleFileMap[r] ?? null;
+      if (roleFile) {
+        fs.writeFileSync(path.join(process.cwd(), roleFile), payload, 'utf8');
+      }
     }
 
-    console.log(`[server] session-auth.json updated (role: ${role || 'default'}).`);
+    console.log(`[server] session-auth.json updated (roles: ${roleList.join(', ')}).`);
   }
 
   // Localhost mode: validate the URL, generate a copy of the source sanity spec with the
@@ -172,6 +184,11 @@ app.post("/api/run-test", async (req, res) => {
     ];
   }
 
+  stopRequested = false;
+
+  // Runs the whole Playwright suite once, acting as `role`. Resolves (never rejects) with the outcome.
+  const runForRole = (role) => new Promise((resolve) => {
+  const runStart = Date.now();
   // Prepare environment for child process
   const childEnv = { ...process.env };
   if (localhostMode && targetUrl) {
@@ -200,7 +217,7 @@ app.post("/api/run-test", async (req, res) => {
     childEnv.SKIP_OIDC = 'true';
     logs.push(`Client sanity mode: targeting ${childEnv.TARGET_URL} (credentials loaded from session-auth.json).`);
   }
-  if (!headless) {
+  if (!headless && !args.includes("--headed")) {
     args.push("--headed");
   }
 
@@ -233,7 +250,6 @@ app.post("/api/run-test", async (req, res) => {
 
   child.on("close", (code) => {
     clearTimeout(timeout);
-    testRunInProgress = false;
     const success = code === 0;
 
     // Check whether Playwright HTML report exists
@@ -511,19 +527,105 @@ app.post("/api/run-test", async (req, res) => {
     } // end legacy JSON parsing
     const reportAvailable = Boolean(reportExists);
 
-    res.status(success ? 200 : 500).json({ success, logs, reportAvailable, customReportAvailable, customReportPath: lastCustomReportPath });
+    // Only trust the report path if it was written during this role's run
+    let roleReportPath = null;
+    try {
+      if (lastCustomReportPath && fs.statSync(lastCustomReportPath).mtimeMs >= runStart - 1000) roleReportPath = lastCustomReportPath;
+    } catch { /* ignore */ }
+    resolve({ success, code, reportAvailable, customReportAvailable, customReportPath: roleReportPath, stdout: stdoutBuffer });
   });
 
   child.on("error", (err) => {
     clearTimeout(timeout);
-    testRunInProgress = false;
     currentChild = null;
     logs.push(`Failed to start Playwright: ${err.message}`);
-    res.status(500).json({ success: false, logs, error: err.message, reportAvailable: false });
+    resolve({ success: false, code: null, reportAvailable: false, customReportAvailable: false, customReportPath: null, stdout: '', error: err.message });
   });
+  });
+
+  // Pull "N passed / N failed / N skipped / N flaky" out of Playwright's list-reporter summary.
+  const parseCounts = (stdout) => {
+    const clean = String(stdout || '').replace(/\u001b\[[0-9;]*m/g, '');
+    const get = (word) => {
+      const m = [...clean.matchAll(new RegExp(`^\\s*(\\d+)\\s+${word}\\b`, 'gm'))].pop();
+      return m ? Number(m[1]) : 0;
+    };
+    return { passed: get('passed'), failed: get('failed'), skipped: get('skipped'), flaky: get('flaky') };
+  };
+
+  (async () => {
+    const results = [];
+    try {
+      for (const r of roleList) {
+        if (stopRequested) {
+          logs.push(`Run stopped - skipping role: ${r}`);
+          results.push({ role: r, status: 'SKIPPED', passed: 0, failed: 0, skipped: 0, flaky: 0, reportName: null });
+          continue;
+        }
+        if (roleList.length > 1) logs.push(`===== Role: ${r} (${results.length + 1}/${roleList.length}) =====`);
+        const out = await runForRole(r);
+        const counts = parseCounts(out.stdout);
+        results.push({
+          role: r,
+          status: out.success ? 'PASSED' : 'FAILED',
+          ...counts,
+          reportName: out.customReportPath ? path.basename(out.customReportPath) : null,
+        });
+        if (roleList.length > 1) {
+          logs.push(`Role ${r}: ${out.success ? 'PASSED' : 'FAILED'} (passed ${counts.passed}, failed ${counts.failed}, skipped ${counts.skipped})`);
+        }
+      }
+
+      const overall = results.every((x) => x.status === 'PASSED');
+      const last = results[results.length - 1];
+      let customReportAvailable = Boolean(last && last.reportName);
+
+      // Multi-role run: write a combined summary page that links to each role's own report
+      if (roleList.length > 1) {
+        const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        const total = results.reduce((a, x) => ({ passed: a.passed + x.passed, failed: a.failed + x.failed, skipped: a.skipped + x.skipped }), { passed: 0, failed: 0, skipped: 0 });
+        const rowsHtml = results.map((x) => {
+          const cls = x.status === 'PASSED' ? 'passed' : x.status === 'FAILED' ? 'failed' : 'skipped';
+          const link = x.reportName ? `<a href="/api/tests/custom-report?name=${encodeURIComponent(x.reportName)}" target="_blank">View report</a>` : '-';
+          return `<tr><td>${esc(x.role)}</td><td class="${cls}">${x.status}</td><td>${x.passed}</td><td>${x.failed}</td><td>${x.skipped}</td><td>${x.flaky}</td><td>${link}</td></tr>`;
+        }).join('\n');
+        const html = `<!doctype html><html><head><meta charset="utf-8"><title>Combined Role Summary</title>
+<style>body{font-family:Inter,Arial,sans-serif;margin:24px;color:#222}h1{font-size:20px}table{width:100%;border-collapse:collapse}th,td{padding:8px;border:1px solid #eee;text-align:left}thead th{background:#f6f8fa}.passed{color:#16a34a;font-weight:600}.failed{color:#ef4444;font-weight:600}.skipped{color:#6b7280}.summary{margin-bottom:16px;padding:12px;background:#f8f9fb;border-radius:6px}</style></head><body>
+<h1>Combined Role Summary</h1>
+<div class="summary"><strong>Scenario:</strong> ${esc(testScenario || testType || '')} &nbsp; <strong>Browser:</strong> ${esc(browser || '')} &nbsp; <strong>Overall:</strong> <span class="${overall ? 'passed' : 'failed'}">${overall ? 'PASSED' : 'FAILED'}</span><br/>
+<strong>Total passed:</strong> ${total.passed} &nbsp; <strong>Total failed:</strong> ${total.failed} &nbsp; <strong>Total skipped:</strong> ${total.skipped}</div>
+<table><thead><tr><th>Role</th><th>Result</th><th>Passed</th><th>Failed</th><th>Skipped</th><th>Flaky</th><th>Report</th></tr></thead><tbody>
+${rowsHtml}
+</tbody></table></body></html>`;
+        const outDir = path.join(process.cwd(), 'custom-reports');
+        if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+        const summaryPath = path.join(outDir, `report-${Date.now()}-summary.html`);
+        fs.writeFileSync(summaryPath, html, 'utf8');
+        lastCustomReportPath = summaryPath;
+        customReportAvailable = true;
+        logs.push(`Combined role summary available at ${summaryPath}`);
+      }
+
+      res.status(overall ? 200 : 500).json({
+        success: overall,
+        logs,
+        reportAvailable: fs.existsSync(path.join(process.cwd(), 'playwright-report', 'index.html')),
+        customReportAvailable,
+        customReportPath: lastCustomReportPath,
+        roleResults: results,
+      });
+    } catch (e) {
+      logs.push(`Run failed: ${e.message}`);
+      res.status(500).json({ success: false, logs, error: e.message, reportAvailable: false });
+    } finally {
+      testRunInProgress = false;
+      currentChild = null;
+    }
+  })();
 });
 
 app.post('/api/stop-test', (req, res) => {
+  stopRequested = true; // also prevents any remaining roles from starting
   // If there's no active process, return success so UI can recover
   if (!currentChild) {
     testRunInProgress = false;
@@ -558,6 +660,7 @@ app.get('/api/run-status', (req, res) => {
 // Force-reset run state on the server (best-effort kill + clear flags)
 app.post('/api/reset-run', (req, res) => {
   try {
+    stopRequested = true;
     if (currentChild && currentChild.pid) {
       killProcessTree(currentChild);
     }
@@ -596,6 +699,15 @@ app.get('/api/custom-report-debug', (req, res) => {
 });
 
 app.get('/api/tests/custom-report', (req, res) => {
+  // Optional ?name=report-xxx.html to open a specific (per-role) report from custom-reports/
+  if (req.query.name) {
+    const safe = path.basename(String(req.query.name));
+    const p = path.join(process.cwd(), 'custom-reports', safe);
+    if (!safe.startsWith('report-') || !safe.endsWith('.html') || !fs.existsSync(p)) {
+      return res.status(404).send('Report not found.');
+    }
+    return res.sendFile(p);
+  }
   if (!lastCustomReportPath || !fs.existsSync(lastCustomReportPath)) {
     return res.status(404).send('No custom report found. Run tests first.');
   }

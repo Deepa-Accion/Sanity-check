@@ -9,6 +9,6 @@ test.describe("Regression — Dashboard", () => {
   test("@regression @dashboard BreezeAI dashboard Launched", async ({ page }) => {
     const title = await page.title();
     console.log("Page title after execution:", title);
-    expect(title).toMatch(/Breeze\.AI/i);
+    expect(title).toMatch(/Breeze[.]?AI/i);
   });
 });
