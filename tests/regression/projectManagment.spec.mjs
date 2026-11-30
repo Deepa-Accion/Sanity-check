@@ -17,6 +17,15 @@ test.describe("Regression — Create Project", () => {
     await cleanupCreatedProjects(page, createdProjectNames);
   });
 
+  test("@regression Create project validation (empty and whitespace names)", async ({ page }) => {
+    const form = await openCreateProject(page);
+    await expect(form.saveButton, "Empty name").toBeDisabled();
+    await form.fillProjectName("   ");
+    await expect(form.saveButton, "Whitespace-only name").toBeDisabled();
+    await form.cancelOrClose();
+    await expect(form.projectNameInput).toBeHidden();
+  });
+    
   test("@regression @createproject BreezeAI create project with tag", async ({ page }) => {
     const currentDateTime = new Date().toISOString().replace(/[:.]/g, "-");
     const projectName = `SanityCheck-${currentDateTime}-Automation`;
@@ -53,11 +62,12 @@ test.describe("Regression — Create Project", () => {
 
     await expect.poll(() => page.url(), { timeout: 20000 }).toMatch(/dashboard/i);
 
+    await page.goto(DEFAULT_BASE_URL, { waitUntil: "domcontentloaded" });
     await expect.poll(
       async () => {
         const destination = await createProjectPage.projectDestination(name);
         if (destination) return true;
-        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.goto(DEFAULT_BASE_URL, { waitUntil: "domcontentloaded" });
         return Boolean(await createProjectPage.projectDestination(name));
       },
       {

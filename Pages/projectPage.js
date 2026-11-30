@@ -1,6 +1,22 @@
-import { expect } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "url";
 import { checkAndRecoverFromAppError } from "../tests/test-utils.mjs";
+import {
+  DEFAULT_BASE_URL,
+  DashboardPage,
+  createProject,
+  projectCard,
+  searchProject,
+  selectProject,
+  selectFirstListedProject,
+  deleteProject,
+} from "./dashboardPage.js";
+import { SettingsPage } from "./settingsPage.js";
+import { apiGet } from "./apiClient.js";
+import { archiveProjectsAsAdmin } from "./adminCleanup.js";
+import { settle, stateOf, observeMenu } from "./permissionProbe.js";
+import { prepareSharedProjectForViewer } from "./knowlegeBase.js";
+import { ACTING_ROLE, ROLE_LABEL, can } from "../tests/role-permissions.mjs";
 
 const TARGET_URL = process.env.TARGET_URL || "https://ai.accionbreeze.com/";
 
@@ -622,8 +638,357 @@ export async function expectGitFormBlocksInvalidInput(page) {
 
   await page.getByPlaceholder("e.g. Backend API, Frontend App").fill("Invalid Git Form Check");
   await page.getByPlaceholder("https://github.com/org/repo").fill("not-a-url");
-  await page.getByPlaceholder("ghp_xxxxxxxxxxxx").fill("x");
+  // The token field's placeholder/visibility has varied between releases, so look it up loosely and
+  // treat it as optional - the rule under test is that an invalid repository URL blocks Save/Test.
+  const tokenInput = page
+    .getByPlaceholder(/ghp_|token/i)
+    .or(page.locator('input[type="password"]'))
+    .first();
+  if (await tokenInput.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await tokenInput.fill("x");
+  } else {
+    console.log("[codeOntology] Git token field not found - continuing without it");
+  }
   await expect(testConnection, "Test Connection with an invalid URL").toBeDisabled();
   await expect(save, "Save with an invalid URL").toBeDisabled();
   await page.getByRole("button", { name: "Cancel" }).click();
+}
+
+
+// ── Project lifecycle: create, open, edit, favourite, archive, restore, delete ──
+// Shared by the sanity and regression suites. A suite that needs a project calls ensureProjectCreated()
+// (optionally with its own state object) instead of creating one itself.
+
+const R = ACTING_ROLE;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+
+// Shared state for a serial run. Every project created here is tracked so the delete scenario
+// (and the afterAll safety net) only ever touches projects this run created.
+export const projectState = {
+  projectName: "",
+  projectId: "",
+  exportedBundlePath: "",
+  createdProjects: new Set(),
+};
+
+/** afterAll safety net: a failed serial test skips the later ones (incl. delete), so archive anything left. */
+export async function cleanupCreatedProjects(browser) {
+  await archiveProjectsAsAdmin(browser, projectState.createdProjects);
+}
+
+export async function createTrackedProject(page, name) {
+  let id = await createProject(page, name);
+  // createProject falls back to the project name when the API gave no id, so read it from the URL instead.
+  if (!UUID_RE.test(id)) id = new URL(page.url()).pathname.match(/\/dashboard\/([^/?#]+)/i)?.[1] || id;
+  expect(id, `Project creation did not return an ID for ${name}`).toMatch(UUID_RE);
+  projectState.createdProjects.add(name);
+  console.log(`Project created: ${name} (${id})`);
+  return id;
+}
+
+export async function ensureProjectCreated(page, state = projectState) {
+  if (state.projectName && state.projectId) return state;
+  if (!can(1)) {
+    throw new Error(`${ROLE_LABEL[R]} cannot create projects; the "create project" test prepares a shared project and must run first.`);
+  }
+  state.projectName = `SanityCheck-${stamp()}-Automation`;
+  state.projectId = await createTrackedProject(page, state.projectName);
+  console.log('Project ID:', state.projectId);
+  console.log('Project Name:', state.projectName);
+  return state;
+}
+
+export async function ensureProjectOpen(page, state = projectState) {
+  await ensureProjectCreated(page, state);
+  if (!page.url().includes(`/dashboard/${state.projectId}`)) {
+    await page.goto(`${DEFAULT_BASE_URL}dashboard/${state.projectId}`, { waitUntil: 'domcontentloaded' });
+    await checkAndRecoverFromAppError(page);
+  }
+  await expect(page, `Project ${state.projectName} should be open`).toHaveURL(new RegExp(`/dashboard/${state.projectId}`));
+}
+
+// Role-dependent controls appear in stages, so read them until they stop changing.
+export async function expectCreateProjectOffered(page, shouldBeOffered) {
+  await expect(page.getByRole('tab', { name: 'My projects' })).toBeVisible({ timeout: 30000 });
+  const state = await settle(page, () => stateOf(page.getByRole('button', { name: /create project/i })));
+  expect(state === 'enabled', `"Create project" for ${ROLE_LABEL[R]}: matrix says ${shouldBeOffered ? 'allowed' : 'blocked'}`).toBe(shouldBeOffered);
+}
+
+// Archive (the app's "Delete") every project this run created, as Admin.
+export async function archiveCreatedProjects(adminPage) {
+  await adminPage.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  const dashboard = new DashboardPage(adminPage);
+  for (const name of [...projectState.createdProjects]) {
+    await dashboard.openProjectTab('All');
+    await searchProject(adminPage, name);
+    await deleteProject(adminPage, name);
+    projectState.createdProjects.delete(name);
+  }
+}
+
+// Archive a single project this run created. `allTab`: Admin finds other users' projects under "All".
+export async function archiveOne(actor, name, { allTab = true } = {}) {
+  await actor.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  if (allTab) await new DashboardPage(actor).openProjectTab('All');
+  await searchProject(actor, name);
+  await deleteProject(actor, name);
+  projectState.createdProjects.delete(name);
+}
+
+export async function createAndVerifyProject(page, ownerPage) {
+  if (can(1)) {
+    await ensureProjectCreated(page);
+  } else {
+    // Matrix row 1: a Viewer cannot create projects. Then the End User prepares the shared project.
+    await expectCreateProjectOffered(page, false);
+    await prepareSharedProjectForViewer(ownerPage);
+  }
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await searchProject(page, projectState.projectName);
+  await expect(
+    projectCard(page, projectState.projectName),
+    can(1) ? 'Newly created project should be listed' : 'The project shared with the Viewer should be listed'
+  ).toBeVisible();
+}
+
+export async function searchAndSelectProject(page) {
+  await ensureProjectCreated(page);
+
+  // A search with no match must not list the project
+  await page.getByPlaceholder(/search projects/i).first().fill(`no-such-project-${Date.now()}`);
+  await expect(projectCard(page, projectState.projectName)).toBeHidden();
+
+  // A matching search lists it, and selecting it opens its dashboard
+  await searchProject(page, projectState.projectName);
+  await expect(projectCard(page, projectState.projectName)).toBeVisible();
+  const openedId = await selectProject(page, projectState.projectName);
+  expect(openedId).toBe(projectState.projectId);
+}
+
+export async function editProjectDescription(page) {
+  await ensureProjectCreated(page);
+  const settings = new SettingsPage(page);
+  await settings.openProjectSettings(projectState.projectName);
+  if (!can(3)) {
+    // Matrix row 3: a Viewer cannot edit - the form has no Save button.
+    expect(await settle(page, () => stateOf(page.getByRole('button', { name: 'Save', exact: true }))), `Save must not be offered to ${ROLE_LABEL[R]}`).toBe('absent');
+    return;
+  }
+  const description = `Edited by sanity ${Date.now()}`;
+  await settings.updateProjectDescription(description);
+  // "Edit Project" opens Project Settings, so return to the project list to check the card.
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await searchProject(page, projectState.projectName);
+  await expect(projectCard(page, projectState.projectName), 'Edited description should persist').toContainText(description);
+}
+
+export async function favouriteAndUnfavouriteProject(page) {
+  await ensureProjectCreated(page); // only ever favourites the project this run created
+  const dashboard = new DashboardPage(page);
+
+  // searchProject() reloads (which resets to "My projects"), so re-open the Favourites tab on every attempt.
+  const listedUnderFavourites = async () => {
+    await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+    await dashboard.openProjectTab('Favourites');
+    await page.getByPlaceholder(/search projects/i).first().fill(projectState.projectName);
+    // isVisible() does not wait, so use waitFor to give the filtered list time to render.
+    return projectCard(page, projectState.projectName).waitFor({ state: 'visible', timeout: 8000 }).then(() => true, () => false);
+  };
+
+  // Wait for the save to complete before navigating, otherwise the in-flight request is aborted.
+  const toggleFavourite = async (expectPressed) => {
+    const saved = page.waitForResponse(
+      (r) => ['POST', 'PUT', 'DELETE'].includes(r.request().method()) && /\/projects\/[^/]+\/favourite$/.test(new URL(r.url()).pathname),
+      { timeout: 30000 }
+    );
+    await dashboard.clickProjectFavourite(projectState.projectName);
+    expect((await saved).status(), 'Favourite toggle should be saved (200)').toBe(200);
+    await expect(
+      projectCard(page, projectState.projectName).getByRole('button', { name: 'Favourite project' })
+    ).toHaveAttribute('aria-pressed', String(expectPressed));
+  };
+
+  await searchProject(page, projectState.projectName);
+  await toggleFavourite(true);
+  await expect
+    .poll(listedUnderFavourites, { message: 'Favourited project should be listed under Favourites', timeout: 60000, intervals: [2000] })
+    .toBe(true);
+
+  // Toggle off from the same place it was set (the project list), not from inside the Favourites tab.
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await searchProject(page, projectState.projectName);
+  await toggleFavourite(false);
+  await expect
+    .poll(async () => !(await listedUnderFavourites()), { message: 'Unfavourited project should leave Favourites', timeout: 60000, intervals: [2000] })
+    .toBe(true);
+}
+
+export async function selectFirstProject(page) {
+  const openedId = await selectFirstListedProject(page);
+  expect(openedId, 'First listed project should open a project dashboard').toMatch(UUID_RE);
+}
+
+export async function verifyProjectDashboardLoads(page) {
+  await ensureProjectOpen(page);
+  await expectProjectDashboardLoaded(page, projectState.projectName, { projectSettings: can(3) });
+}
+
+export async function archiveThenRestoreProject(page) {
+  if (!can(4)) {
+    // Matrix row 4: a Viewer cannot delete - the project card menu has no Delete.
+    await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+    await searchProject(page, projectState.projectName);
+    const card = projectCard(page, projectState.projectName);
+    const items = await observeMenu(page, () => card.getByRole('button', { name: /project options/i }).click());
+    expect(Object.keys(items), `Delete must not be offered to ${ROLE_LABEL[R]}`).not.toContain('Delete');
+    return;
+  }
+  const name = `SanityRestore-${stamp()}-Automation`;
+  await createTrackedProject(page, name);
+  await archiveOne(page, name, { allTab: R === 'admin' });
+  projectState.createdProjects.add(name); // restored below, so keep tracking it for final cleanup
+
+  const dashboard = new DashboardPage(page);
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await dashboard.openProjectTab('Archived');
+  await searchProject(page, name);
+  await expect(dashboard.projectCard(name)).toContainText(/days until permanent deletion/);
+  await dashboard.restoreProject(name);
+
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  if (R === 'admin') await dashboard.openProjectTab('All');
+  await searchProject(page, name);
+  await expect(dashboard.projectCard(name), 'Restored project should be active again').toBeVisible();
+}
+
+export async function deleteCreatedProjects(adminPage) {
+  expect(projectState.createdProjects.size, 'Nothing to delete - no project was created by this run').toBeGreaterThan(0);
+  const names = [...projectState.createdProjects];
+  await archiveCreatedProjects(adminPage);
+
+  // Archived projects move to the Archived tab (restorable for 30 days)
+  await adminPage.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await new DashboardPage(adminPage).openProjectTab('Archived');
+  for (const name of names) {
+    await searchProject(adminPage, name);
+    await expect(projectCard(adminPage, name), `"${name}" should be listed under Archived`).toBeVisible();
+  }
+}
+
+export async function permanentlyDeleteArchivedProject(page, adminPage) {
+  test.skip(!can(4), `${ROLE_LABEL[R]} cannot delete projects (Delete is checked as blocked above).`);
+  const name = `SanityPurge-${stamp()}-Automation`;
+  await createTrackedProject(page, name);
+  await archiveOne(page, name, { allTab: R === 'admin' });
+
+  // Permanent delete is not a row in the matrix. Observed: only the System Admin is offered it; the
+  // End User owner's archived card has just "Restore". Record that, then check the feature as Admin.
+  let purger = page;
+  if (R === 'default') {
+    const ownerCard = new DashboardPage(page).projectCard(name);
+    await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+    await new DashboardPage(page).openProjectTab('Archived');
+    await page.getByPlaceholder(/search projects/i).first().fill(name);
+    await expect(ownerCard).toBeVisible({ timeout: 30000 });
+    const offered = await settle(page, () => ownerCard.getByRole('button').count());
+    if (offered < 2) {
+      test.info().annotations.push({
+        type: 'not-in-matrix',
+        description: 'The End User owner is not offered Permanently delete (only Restore); it is checked as Admin below.',
+      });
+    }
+    purger = adminPage;
+  }
+
+  const dashboard = new DashboardPage(purger);
+  await purger.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await dashboard.openProjectTab('Archived');
+  await searchProject(purger, name);
+  await dashboard.permanentlyDeleteProject(name);
+  // The purge continues in the background (about 3 minutes); nothing further to clean up.
+}
+
+export async function generateCodeOntology(page, adminPage) {
+  if (!can(9)) {
+    // Matrix row 9: a Viewer cannot add a code ontology. The app hides "New Ontology" for this role (it is
+    // absent, not disabled), so accept hidden or disabled and fail only if a usable button is offered.
+    await ensureProjectCreated(page);
+    await page.goto(`${DEFAULT_BASE_URL}code-ontology/${projectState.projectId}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.getByPlaceholder('Search ontologies...')).toBeVisible({ timeout: 30000 });
+    const createButtons = page.getByRole('button', { name: /(New|Create|Add)\s+(Code\s+)?Ontology/i });
+    const usable = async () => {
+      let count = 0;
+      for (const b of await createButtons.all()) {
+        if ((await b.isVisible()) && (await b.isEnabled())) count++;
+      }
+      return count;
+    };
+    expect(await settle(page, usable), `"New Ontology" must be hidden or disabled for ${ROLE_LABEL[R]}`).toBe(0);
+    return;
+  }
+  // Dedicated project - code ontology is independent of the functional project
+  const codeProjectId = await createTrackedProject(page, `CodeOntology-${stamp()}-Automation`);
+  const ontologyName = 'Sanity-check Automation Repo';
+  await uploadAndGenerateCodeOntology(page, codeProjectId, ontologyName);
+  await expect(codeOntologyCard(page, ontologyName), `Ontology "${ontologyName}" should be listed`).toBeVisible({ timeout: 60000 });
+  await waitForCodeOntologyActive(page, ontologyName);
+
+  // Counts are filled in while the ontology is processed, so assert them once it is Active.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(codeOntologyCard(page, ontologyName)).toBeVisible({ timeout: 30000 });
+  for (const stat of ['Files', 'Functions', 'Lines of Code']) {
+    // The list does not always live-update, so reload every few polls while the count is still empty.
+    let polls = 0;
+    await expect
+      .poll(async () => {
+        const value = await getCodeOntologyStat(page, ontologyName, stat).catch(() => null);
+        if (!(value > 0) && ++polls % 4 === 0) {
+          await page.reload({ waitUntil: 'domcontentloaded' });
+        }
+        return value;
+      }, { message: `${stat} count of the parsed repo`, timeout: 180000, intervals: [2000, 5000, 5000] })
+      .toBeGreaterThan(0);
+  }
+
+  // Matrix row 15: "Re-generate Embeddings" is for the System Admin only.
+  if (can(15)) {
+    await regenerateCodeOntologyEmbeddings(page, ontologyName);
+  } else {
+    const card = codeOntologyCard(page, ontologyName);
+    const items = await observeMenu(page, () => card.getByRole('button', { name: 'More options' }).click());
+    expect(Object.keys(items), `Re-generate Embeddings must not be offered to ${ROLE_LABEL[R]}`).not.toContain('Re-generate Embeddings');
+    // The feature itself must still work, so run it as Admin.
+    await adminPage.goto(`${DEFAULT_BASE_URL}code-ontology/${codeProjectId}`, { waitUntil: 'domcontentloaded' });
+    await regenerateCodeOntologyEmbeddings(adminPage, ontologyName);
+  }
+
+  // Git Integration form validation
+  await expectGitFormBlocksInvalidInput(page);
+}
+
+export async function verifyGraphVisualizer(page) {
+  await ensureProjectOpen(page);
+  await openGraphVisualizer(page);
+}
+
+export async function verifyAiChatNamesRealPersonas(page, request) {
+  await ensureProjectOpen(page);
+  // Ground truth: persona names stored in the functional graph
+  const personas = await (await apiGet(request, `/functional-graph/${projectState.projectId}/Persona`)).json();
+  // Persona nodes carry their display name in the `persona` field (e.g. { persona: "Admin", nameKey: "admin" }).
+  const names = [...new Set(personas.data.map((node) => node.persona).filter(Boolean))];
+  expect(names.length, 'Project must have personas to ask about').toBeGreaterThan(0);
+
+  const after = await askBreeze(page, 'List the personas in this project.');
+  expect(
+    names.some((name) => after.toLowerCase().includes(name.toLowerCase())),
+    `Answer should mention at least one real persona (${names.join(', ')})`
+  ).toBe(true);
+}
+
+export async function verifyMcpAdvertised(page) {
+  await ensureProjectOpen(page);
+  const mcpUrl = await getAdvertisedMcpUrl(page);
+  expect(mcpUrl, "MCP URL shown by 'Connect AI tools'").toMatch(/^https?:\/\/.+\/mcp$/);
 }

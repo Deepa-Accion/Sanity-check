@@ -1,4 +1,10 @@
 import { expect } from "@playwright/test";
+import { DEFAULT_BASE_URL } from "./dashboardPage.js";
+import { projectState, ensureProjectOpen } from "./projectPage.js";
+import { settle, stateOf } from "./permissionProbe.js";
+import { ACTING_ROLE, ROLE_LABEL, can } from "../tests/role-permissions.mjs";
+
+const R = ACTING_ROLE;
 
 const TARGET_URL = process.env.TARGET_URL || "https://ai.accionbreeze.com/";
 
@@ -91,12 +97,15 @@ export async function downloadArtifactPlainHtml(page, projectId) {
 
   await expect(downloadDocumentationBtn).toBeVisible({ timeout: 5000 });
   await expect(downloadDocumentationBtn).toBeEnabled({ timeout: 5000 });
+  const rowsBefore = await page.locator('tbody tr').count();
   await downloadDocumentationBtn.click();
   await expect(generateFunctionalDialog).toBeVisible({ timeout: 5000 });
 
   await expect(dwnldArtifactPlainHtmlBtn).toBeVisible({ timeout: 5000 });
   await expect(dwnldArtifactPlainHtmlBtn).toBeEnabled({ timeout: 5000 });
   await dwnldArtifactPlainHtmlBtn.click();
+  // "Ready" may already be showing for an earlier artifact, so wait for the NEW row to be listed.
+  await expect(page.locator('tbody tr')).toHaveCount(rowsBefore + 1, { timeout: 30000 });
   await expect(artifactReady).toBeVisible({ timeout: 10000 });
   return getArtifactRecordCount(page);
 }
@@ -403,11 +412,32 @@ export async function downloadArtifactPlainMarkdown(page, projectId) {
   await ensureArtifactsPage(page, projectId);
   await expect(downloadDocumentationBtn).toBeVisible({ timeout: 10000 });
   await expect(downloadDocumentationBtn).toBeEnabled({ timeout: 10000 });
+  const rowsBefore = await page.locator('tbody tr').count();
   await downloadDocumentationBtn.click();
 
   await expect(generateFunctionalDialog).toBeVisible({ timeout: 10000 });
   await expect(dwnldArtifactPlainMarkdownBtn).toBeVisible({ timeout: 10000 });
   await expect(dwnldArtifactPlainMarkdownBtn).toBeEnabled({ timeout: 10000 });
   await dwnldArtifactPlainMarkdownBtn.click();
+  // "Ready" may already be showing for an earlier artifact, so wait for the NEW row to be listed.
+  await expect(page.locator('tbody tr')).toHaveCount(rowsBefore + 1, { timeout: 30000 });
   await expect(artifactReady).toBeVisible({ timeout: 10000 });
+}
+
+
+// ── Artifact scenarios ──────────────────────────────────────────────────────
+
+export async function generateAndValidatePlainHtmlArtifact(page) {
+  await ensureProjectOpen(page);
+  await page.goto(`${DEFAULT_BASE_URL}knowledge/${projectState.projectId}`, { waitUntil: 'domcontentloaded' });
+  if (!can(11)) {
+    // Matrix row 11: a Viewer cannot generate artifacts - no enabled "Functional Documentation" / "Gherkin" button.
+    await expect(page.getByRole('heading', { name: 'Artifacts', exact: true })).toBeVisible({ timeout: 30000 });
+    for (const name of [/^Functional Documentation/i, /^Gherkin/i]) {
+      expect(await settle(page, () => stateOf(page.getByRole('button', { name }).first())), `Artifact generation (${name}) must not be offered to ${ROLE_LABEL[R]}`).not.toBe('enabled');
+    }
+    return;
+  }
+  await downloadArtifactPlainHtml(page, projectState.projectId);
+  await validateDownloadedPlainHtml(page, projectState.projectName);
 }

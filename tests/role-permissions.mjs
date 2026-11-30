@@ -23,13 +23,13 @@ export const MATRIX = {
   2: ALL, //      View Project
   3: EDITORS, //  Edit Project
   4: EDITORS, //  Delete Project
-  5: ALL, //      Export Project
+  5: EDITORS, //  Export Project (Viewer: no Export offered)
   6: EDITORS, //  Import Project
   7: [true, true, true, false], // Generate functional ontology
   8: ALL, //      View functional graph
   9: EDITORS, //  Generate code ontology
   10: ALL, //     View code graph
-  11: ALL, //     Generate artifacts
+  11: ALL, //     Generate artifacts (Viewer: allowed)
   12: ALL, //     View generated artifacts
   13: EDITORS, // Generate architecture ontology
   14: ALL, //     View generated architecture
@@ -54,3 +54,6 @@ const COLUMN = { default: 0, admin: 1, viewer: 3 };
 
 /** May the role selected for this run perform matrix row `row`? */
 export const can = (row, role = ACTING_ROLE) => MATRIX[row][COLUMN[role]];
+
+/** Test title, tagged with the role label when the run is not the default role (e.g. "... [Viewer]"). */
+export const roleTitle = (name) => (ACTING_ROLE === "default" ? name : `${name} [${ROLE_LABEL[ACTING_ROLE]}]`);

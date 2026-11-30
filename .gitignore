@@ -32,3 +32,6 @@ session-auth-viewer.json
 # Breeze config (contains API key)
 .breeze.json
 
+
+# Sanity suite run state (shared project, projects to clean up)
+.sanity-state.json

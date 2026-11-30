@@ -18,7 +18,26 @@ export default function App() {
   const [prodKey, setProdKey] = useState("");
   const [prodToken, setProdToken] = useState("");
   const [prodAuthError, setProdAuthError] = useState(null);
-  const [role, setRole] = useState("default");
+  const ROLE_OPTIONS = [
+    { value: "default", label: "Default" },
+    { value: "admin", label: "Admin" },
+    { value: "viewer", label: "Viewer" },
+  ];
+  const [roles, setRoles] = useState(["default"]);
+  const [roleMenuOpen, setRoleMenuOpen] = useState(false);
+  const roleMenuRef = useRef(null);
+  useEffect(() => {
+    const onDown = (e) => {
+      if (roleMenuRef.current && !roleMenuRef.current.contains(e.target)) setRoleMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, []);
+  const toggleRole = (value) =>
+    setRoles((prev) => (prev.includes(value) ? prev.filter((r) => r !== value) : [...prev, value]));
+  const roleSummary = roles.length
+    ? ROLE_OPTIONS.filter((o) => roles.includes(o.value)).map((o) => o.label).join(", ")
+    : "Select role(s)";
   const [clientUrl, setClientUrl] = useState("");
   const [clientUrlError, setClientUrlError] = useState(null);
   // Module filter for regression dev: null = all modules (no filter sent to server)
@@ -136,6 +155,17 @@ export default function App() {
       setProdAuthError(null);
     }
 
+    // Roles: only the Breeze platform shows the selector; everywhere else runs as Default
+    const rolesToRun = showRoleSelector ? roles : ["default"];
+    if (rolesToRun.length === 0) {
+      addTestLog("Select at least one role — aborting run.");
+      setTestFailed(true);
+      setRunStatus("failed");
+      setTestInProgress(false);
+      setProcessCompleted(true);
+      return;
+    }
+
     try {
       // For regression dev: send selected modules (empty array = run all)
       const modulesPayload = isRegressionDev ? selectedModules : undefined;
@@ -145,8 +175,8 @@ export default function App() {
         : isClientSanity
         ? { testScenario, browser, headless, clientUrl: clientUrl.trim(), prodKey: prodKey.trim(), prodToken: prodToken.trim() }
         : requiresManualAuth
-        ? { testScenario, browser, headless, role, prodKey: prodKey.trim(), prodToken: prodToken.trim() }
-        : { testScenario, browser, headless, role, ...(modulesPayload !== undefined && { modules: modulesPayload }) };
+        ? { testScenario, browser, headless, roles: rolesToRun, prodKey: prodKey.trim(), prodToken: prodToken.trim() }
+        : { testScenario, browser, headless, roles: rolesToRun, ...(modulesPayload !== undefined && { modules: modulesPayload }) };
 
       const response = await fetch("/api/run-test", {
         signal: controller.signal,
@@ -481,16 +511,48 @@ export default function App() {
           {showRoleSelector && (
             <div style={styles.formGroup}>
               <label style={styles.label}>Role</label>
-              <select
-                style={styles.select}
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-                disabled={testInProgress}
-              >
-                <option value="default">Default</option>
-                <option value="admin">Admin</option>
-                <option value="viewer">Viewer</option>
-              </select>
+              <div ref={roleMenuRef} style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  style={{ ...styles.select, width: "100%", textAlign: "left", cursor: testInProgress ? "not-allowed" : "pointer" }}
+                  onClick={() => !testInProgress && setRoleMenuOpen((o) => !o)}
+                  disabled={testInProgress}
+                  aria-haspopup="listbox"
+                  aria-expanded={roleMenuOpen}
+                >
+                  {roleSummary}
+                </button>
+                {roleMenuOpen && (
+                  <div
+                    role="listbox"
+                    aria-multiselectable="true"
+                    style={{
+                      position: "absolute", top: "100%", left: 0, right: 0, zIndex: 20,
+                      background: "#fff", border: "1px solid #d1d5db", borderRadius: 6,
+                      boxShadow: "0 4px 12px rgba(0,0,0,0.12)", padding: 6, marginTop: 2,
+                    }}
+                  >
+                    {ROLE_OPTIONS.map((o) => (
+                      <label
+                        key={o.value}
+                        style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", cursor: "pointer", fontSize: 14 }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={roles.includes(o.value)}
+                          onChange={() => toggleRole(o.value)}
+                        />
+                        {o.label}
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {roles.length > 1 && (
+                <div style={{ fontSize: 12, color: "#6b7280", marginTop: 4 }}>
+                  Runs in order: Default, then Admin, then Viewer. A combined summary is produced at the end.
+                </div>
+              )}
             </div>
           )}
 

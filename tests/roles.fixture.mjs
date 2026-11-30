@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { collectPage } from "../healing/PageCollector.js";
+import { captureApiCalls, recordApiTemplates } from "../Pages/apiClient.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -19,6 +20,9 @@ const adminSession   = loadSession(path.join(__dirname, "../session-auth-admin.j
 const viewerSession  = loadSession(path.join(__dirname, "../session-auth-viewer.json"));
 
 async function injectSession(page, sessionAuth) {
+  // Record the backend calls this page makes (API sanity checks and the api-calls report).
+  captureApiCalls(page);
+  recordApiTemplates(page);
   if (process.env.LOCALHOST_RUN !== "true" && sessionAuth?.key && sessionAuth?.value) {
     await page.addInitScript(({ key, value }) => {
       try {

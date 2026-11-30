@@ -22,6 +22,7 @@ export default defineConfig({
     ['./reporter/HealingReporter.mjs'],
   ],
   ...(isLocalhostRun ? {} : { globalSetup: "./global-setup.js" }),
+  globalTeardown: "./global-teardown.js", // archives the projects the sanity suite left behind
   use: {
     baseURL: TARGET_URL,
     ...(isLocalhostRun ? {} : { storageState: "auth.json" }),

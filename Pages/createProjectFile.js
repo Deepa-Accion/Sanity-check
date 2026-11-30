@@ -4,7 +4,7 @@ export class CreateProjectPage {
   constructor(page) {
     this.page = page;
     this.createProjectButton = page.getByRole("button", { name: /create project/i });
-    this.projectNameInput = page.getByPlaceholder(/^enter component name$/i);
+    this.projectNameInput = page.getByPlaceholder(/^enter project name$/i);
     this.descriptionInput = page.getByPlaceholder(/^enter project description$/i);
     this.tagInput = page.getByPlaceholder(/^add a tag$/i);
     this.addTagButton = page.getByRole("button", { name: /^add$/i });
@@ -71,9 +71,9 @@ export class CreateProjectPage {
   }
 
   async visibleValidationMessage() {
-    const message = this.page.locator('[role="alert"], [aria-live="assertive"], p, span').filter({
+    const message = this.page.locator('[role="alert"], [role="status"], [aria-live], [class*="toast" i], p, span').filter({
       hasText: /required|invalid|already exists|duplicate|must|error/i,
-    }).first();
+    }).and(this.page.locator(":visible")).first();
     if (!(await message.isVisible().catch(() => false))) {
       return "";
     }

@@ -1,5 +1,8 @@
 import { expect } from '@playwright/test';
 import { CreateProjectPage } from './createProjectFile.js';
+import { trackApiBase, captureApiCalls } from './apiClient.js';
+import { collectPage } from '../healing/PageCollector.js';
+import { checkAndRecoverFromAppError } from '../tests/test-utils.mjs';
 
 export const DEFAULT_BASE_URL = process.env.TARGET_URL || 'https://ai.accionbreeze.com/';
 
@@ -326,7 +329,7 @@ export class DashboardPage {
     await expect(createProjectButton).toBeVisible({ timeout: 30000 });
     await createProjectButton.click();
 
-    const nameInput = this.page.getByPlaceholder(/^enter component name$/i).first();
+    const nameInput = this.page.getByPlaceholder(/^enter project name$/i).first();
     await expect(nameInput).toBeVisible({ timeout: 30000 });
     await nameInput.fill(projectName);
 
@@ -380,7 +383,7 @@ export class DashboardPage {
     await expect(editAction).toBeVisible({ timeout: 30000 });
     await editAction.click();
 
-    const nameInput = this.page.getByPlaceholder(/^enter component name$/i).first();
+    const nameInput = this.page.getByPlaceholder(/^enter project name$/i).first();
     if (options.name !== undefined) {
       await expect(nameInput).toBeVisible({ timeout: 30000 });
       await nameInput.fill(options.name);
@@ -539,5 +542,32 @@ export class DashboardPage {
     const projectButton = this.page.getByRole('button', { name: /projects/i }).first();
     await expect(projectButton).toBeVisible({ timeout: 30000 });
     await projectButton.click();
+  }
+}
+
+
+// ── Opening the app / verifying it launched ─────────────────────────────────
+
+/** beforeEach for the suites: open the app, recover from the app's error screen, snapshot the page for auto-healing. */
+export async function openApp(page) {
+  trackApiBase(page);
+  captureApiCalls(page);
+  await page.goto(DEFAULT_BASE_URL, { waitUntil: 'domcontentloaded' });
+  await checkAndRecoverFromAppError(page);
+  try {
+    await collectPage(page, 'dashboard');
+  } catch (err) {
+    console.warn('[collectPageData] Snapshot failed (non-fatal):', err?.message);
+  }
+}
+
+export async function verifyDashboardLaunched(page) {
+  const pageTitle = await page.title();
+  console.log('Page title after execution:', pageTitle);
+  // Accept both prod ("BreezeAI") and localhost ("Automation UI") titles
+  if (process.env.TARGET_URL && process.env.TARGET_URL.includes('localhost')) {
+    expect(pageTitle.length).toBeGreaterThan(0);
+  } else {
+    expect(pageTitle).toMatch(/Breeze[.]?AI/i);
   }
 }
